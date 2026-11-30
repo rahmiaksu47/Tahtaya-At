@@ -1,6 +1,4 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import type Peer from 'peerjs';
-import type { DataConnection, MediaConnection } from 'peerjs';
 import { 
   Wifi, 
   WifiOff, 
@@ -42,7 +40,9 @@ import {
   ChevronUp,
   ChevronDown,
   Monitor,
-  Home
+  Home,
+  Flashlight,
+  Focus
 } from 'lucide-react';
 import { TelegramToast, ToastItem } from '../components/TelegramToast';
 import { MobileDrawPad } from '../components/MobileDrawPad';
@@ -51,11 +51,17 @@ import { PWAInstallBanner } from '../components/PWAInstallBanner';
 import { CameraPermissionModal } from '../components/CameraPermissionModal';
 import { ThemeToggle } from '../context/ThemeContext';
 import { sounds } from '../utils/audio';
+import { RoomTransportClient } from '../utils/roomTransport';
 import {
   CAMERA_ASPECT_OPTIONS,
   getCameraAspectOption,
   getCameraPreviewBoxClass,
   renderFramedVideoCanvas,
+  encodeSharpCameraFrame,
+  applyHighClarityCameraTrackSettings,
+  getCameraHardwareCapabilities,
+  triggerSingleShotRefocus,
+  toggleCameraTorch,
 } from '../utils/cameraFraming';
 import { 
   MediaFileType, 
@@ -75,22 +81,43 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
   const [pinDigits, setPinDigits] = useState<string[]>(['', '', '', '', '', '']);
   const [isConnecting, setIsConnecting] = useState<boolean>(false);
   const [isConnected, setIsConnected] = useState<boolean>(false);
+  const [isReconnecting, setIsReconnecting] = useState<boolean>(false);
   const [connectedPin, setConnectedPin] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Peer & WebRTC instances
-  const peerRef = useRef<Peer | null>(null);
-  const connRef = useRef<DataConnection | null>(null);
-  const mediaCallRef = useRef<MediaConnection | null>(null);
+  // MEB-Safe Hybrid Transport instance
+  const transportRef = useRef<RoomTransportClient | null>(null);
+  const cameraStreamLoopRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Document Camera & Permission Modal state
   const [isCameraActive, setIsCameraActive] = useState<boolean>(false);
+  const isCameraActiveRef = useRef<boolean>(false);
   const [cameraFacing, setCameraFacing] = useState<'environment' | 'user'>('environment');
   const [cameraAspectMode, setCameraAspectMode] = useState<CameraAspectMode>('16:9');
+  const cameraAspectModeRef = useRef<CameraAspectMode>('16:9');
+  const [cameraClarityMode, setCameraClarityMode] = useState<'ultra' | 'smooth'>('ultra');
+  const cameraClarityModeRef = useRef<'ultra' | 'smooth'>('ultra');
+  const [isTorchOn, setIsTorchOn] = useState<boolean>(false);
+  const [cameraCapabilities, setCameraCapabilities] = useState<{
+    supportsTorch: boolean;
+    supportsFocus: boolean;
+  }>({ supportsTorch: false, supportsFocus: false });
+
+  useEffect(() => {
+    isCameraActiveRef.current = isCameraActive;
+  }, [isCameraActive]);
   const [isCameraModalOpen, setIsCameraModalOpen] = useState<boolean>(false);
   const [cameraModalMode, setCameraModalMode] = useState<'live-stream' | 'photo-snap'>('live-stream');
   const localStreamRef = useRef<MediaStream | null>(null);
   const phonePreviewVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    cameraAspectModeRef.current = cameraAspectMode;
+  }, [cameraAspectMode]);
+
+  useEffect(() => {
+    cameraClarityModeRef.current = cameraClarityMode;
+  }, [cameraClarityMode]);
 
   // Upload progress state for up to 200MB files
   const [uploadProgress, setUploadProgress] = useState<{
@@ -174,143 +201,183 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
     }
   };
 
-  // Safe message sender
+  // Safe message sender over MEB HTTPS/WSS 443 Relay
   const sendMessage = useCallback((msg: PeerMessage) => {
-    if (connRef.current && connRef.current.open) {
+    if (transportRef.current) {
       try {
-        connRef.current.send(msg);
+        transportRef.current.send(msg);
       } catch (err) {
         console.error('Send error:', err);
       }
     }
   }, []);
 
-  // Connect to board Peer
+  // Connect to board via MEB Fatih Firewall-Safe Transport (WSS 443 -> Pure-HTTPS Fallback)
   const connectToBoard = useCallback(async (targetPin: string) => {
     if (!targetPin || targetPin.length !== 6) {
       setErrorMessage('Lütfen 6 haneli oda kodunu eksiksiz girin.');
       return;
     }
 
+    if (transportRef.current) {
+      transportRef.current.destroy();
+      transportRef.current = null;
+    }
+
     setIsConnecting(true);
     setErrorMessage(null);
 
     try {
-      const { default: PeerClass } = await import('peerjs');
+      const transport = new RoomTransportClient({
+        pin: targetPin,
+        role: 'kumanda',
+        events: {
+          onReady: () => {
+            setIsConnected(true);
+            setIsConnecting(false);
+            setIsReconnecting(false);
+            setConnectedPin(targetPin);
+            try {
+              sessionStorage.setItem('tahtaya_at_active_pin', targetPin);
+            } catch {
+              // safe
+            }
+            triggerHaptic(50);
+            sounds.playTelegramConnect();
 
-      const clientPeerId = `kumanda-${targetPin}-${Math.random().toString(36).substring(2, 7)}`;
-      const peer = new PeerClass(clientPeerId, {
-        debug: 1,
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:global.stun.twilio.com:3478' },
-          ],
+            addToast({
+              type: 'connect',
+              title: 'Tahtaya Bağlandı',
+              message: `Oda ${targetPin} ile güvenli bağlantı kuruldu. Kontroller aktif.`,
+              deviceName: 'Mobil Kumanda',
+            });
+
+            const deviceName = /Mobi|Android|iPhone/i.test(navigator.userAgent)
+              ? 'Öğretmen Telefonu'
+              : 'Öğretmen Kumandası';
+            transport.send({
+              type: 'CONNECT_HANDSHAKE',
+              deviceName,
+              timestamp: Date.now(),
+            });
+          },
+          onReconnecting: () => {
+            setIsReconnecting(true);
+          },
+          onReconnected: () => {
+            setIsReconnecting(false);
+            setIsConnected(true);
+            const deviceName = /Mobi|Android|iPhone/i.test(navigator.userAgent)
+              ? 'Öğretmen Telefonu'
+              : 'Öğretmen Kumandası';
+            transport.send({
+              type: 'CONNECT_HANDSHAKE',
+              deviceName,
+              timestamp: Date.now(),
+            });
+            if (isCameraActiveRef.current) {
+              transport.send({ type: 'SET_CAMERA_ASPECT', aspectMode: cameraAspectModeRef.current });
+              transport.send({ type: 'CAMERA_STREAM_START', aspectMode: cameraAspectModeRef.current });
+            }
+            addToast({
+              type: 'connect',
+              title: 'Bağlantı Yenilendi',
+              message: 'Mobil ağ geçişi sonrası tahta bağlantısı otomatik olarak kurtarıldı.',
+            });
+          },
+          onMessage: (msg) => {
+            if (msg.type === 'BOARD_STATE_UPDATE') {
+              setBoardState({
+                activeMediaIndex: msg.activeMediaIndex,
+                totalMedia: msg.totalMedia,
+                activeMediaName: msg.activeMediaName,
+                rotation: msg.rotation,
+                zoomLevel: msg.zoomLevel,
+                isTimerRunning: msg.isTimerRunning,
+                timerLeft: msg.timerLeft,
+                isBlackout: msg.isBlackout,
+                bgMode: msg.bgMode,
+                docFilter: msg.docFilter,
+              });
+              setIsTimerRunning(msg.isTimerRunning);
+            } else if (msg.type === 'STUDENT_PICKED') {
+              triggerHaptic([40, 60, 40]);
+              sounds.playFanfare();
+              if (typeof msg.studentNumber === 'number') {
+                setLatestPickedStudent(`No: ${msg.studentNumber}`);
+                addToast({
+                  type: 'info',
+                  title: 'Şanslı Öğrenci Seçildi',
+                  message: `Tahtada seçilen numara: ${msg.studentNumber}`,
+                });
+              } else if (msg.studentName) {
+                setLatestPickedStudent(msg.studentName);
+                addToast({
+                  type: 'info',
+                  title: 'Şanslı Öğrenci Seçildi',
+                  message: `Tahtada seçilen öğrenci: ${msg.studentName}`,
+                });
+              }
+            }
+          },
+          onPeerDisconnected: () => {
+            setIsConnected(false);
+            setIsConnecting(false);
+            setIsReconnecting(false);
+            try {
+              sessionStorage.removeItem('tahtaya_at_active_pin');
+            } catch {
+              // safe
+            }
+            sounds.playTelegramDisconnect();
+            addToast({
+              type: 'disconnect',
+              title: 'Bağlantı Kapandı',
+              message: 'Tahta ile bağlantı sonlandırıldı.',
+            });
+            stopDocumentCamera();
+          },
+          onError: (_code, message) => {
+            setIsConnecting(false);
+            setIsConnected(false);
+            setIsReconnecting(false);
+            try {
+              sessionStorage.removeItem('tahtaya_at_active_pin');
+            } catch {
+              // safe
+            }
+            setErrorMessage(message || 'Tahta bulunamadı. Tahtadaki 6 haneli kodun aktif olduğundan emin olun.');
+          },
         },
       });
 
-      peerRef.current = peer;
-
-      peer.on('open', () => {
-        const boardPeerId = `tahta-${targetPin}`;
-        const conn = peer.connect(boardPeerId, { reliable: true });
-
-        conn.on('open', () => {
-          connRef.current = conn;
-          setIsConnected(true);
-          setIsConnecting(false);
-          setConnectedPin(targetPin);
-          triggerHaptic(50);
-          sounds.playTelegramConnect();
-
-          addToast({
-            type: 'connect',
-            title: 'Tahtaya Bağlandı',
-            message: `Oda tahta-${targetPin} ile bağlantı kuruldu. Kontroller aktif.`,
-            deviceName: 'Mobil Kumanda',
-          });
-
-          const deviceName = /Mobi|Android|iPhone/i.test(navigator.userAgent) ? 'Öğretmen Telefonu' : 'Öğretmen Kumandası';
-          conn.send({
-            type: 'CONNECT_HANDSHAKE',
-            deviceName,
-            timestamp: Date.now(),
-          } as PeerMessage);
-        });
-
-        conn.on('data', (raw: unknown) => {
-          const msg = raw as PeerMessage;
-          if (msg.type === 'BOARD_STATE_UPDATE') {
-            setBoardState({
-              activeMediaIndex: msg.activeMediaIndex,
-              totalMedia: msg.totalMedia,
-              activeMediaName: msg.activeMediaName,
-              rotation: msg.rotation,
-              zoomLevel: msg.zoomLevel,
-              isTimerRunning: msg.isTimerRunning,
-              timerLeft: msg.timerLeft,
-              isBlackout: msg.isBlackout,
-              bgMode: msg.bgMode,
-              docFilter: msg.docFilter,
-            });
-            setIsTimerRunning(msg.isTimerRunning);
-          } else if (msg.type === 'STUDENT_PICKED') {
-            triggerHaptic([40, 60, 40]);
-            sounds.playFanfare();
-            if (typeof msg.studentNumber === 'number') {
-              setLatestPickedStudent(`No: ${msg.studentNumber}`);
-              addToast({
-                type: 'info',
-                title: 'Şanslı Öğrenci Seçildi',
-                message: `Tahtada seçilen numara: ${msg.studentNumber}`,
-              });
-            } else if (msg.studentName) {
-              setLatestPickedStudent(msg.studentName);
-              addToast({
-                type: 'info',
-                title: 'Şanslı Öğrenci Seçildi',
-                message: `Tahtada seçilen öğrenci: ${msg.studentName}`,
-              });
-            }
-          }
-        });
-
-        conn.on('close', () => {
-          setIsConnected(false);
-          setIsConnecting(false);
-          sounds.playTelegramDisconnect();
-          addToast({
-            type: 'disconnect',
-            title: 'Bağlantı Kapandı',
-            message: 'Tahta ile bağlantı sonlandırıldı.',
-          });
-          stopDocumentCamera();
-        });
-
-        conn.on('error', (err) => {
-          console.error('Conn error:', err);
-          setErrorMessage('Tahta ile bağlantı kurulamadı. Kodu kontrol ediniz.');
-          setIsConnecting(false);
-        });
-      });
-
-      peer.on('error', (err) => {
-        console.error('Peer error:', err);
-        setIsConnecting(false);
-        if (err.type === 'peer-unavailable') {
-          setErrorMessage('Tahta bulunamadı. Tahtadaki 6 haneli kodun aktif olduğundan emin olun.');
-        } else {
-          setErrorMessage(`Bağlantı hatası: ${err.message || err.type}`);
-        }
-      });
+      transportRef.current = transport;
+      await transport.start();
     } catch (err) {
       console.error('Init error:', err);
       setIsConnecting(false);
-      setErrorMessage('WebRTC başlatılamadı.');
+      setIsReconnecting(false);
+      setErrorMessage('Tahta bağlantısı başlatılamadı.');
     }
   }, [addToast]);
 
-  // Read ?kod=XXXXXX from URL on mount
+  // Clean up transport & camera on unmount
+  useEffect(() => {
+    return () => {
+      if (cameraStreamLoopRef.current) {
+        clearTimeout(cameraStreamLoopRef.current);
+      }
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      if (transportRef.current) {
+        transportRef.current.destroy();
+        transportRef.current = null;
+      }
+    };
+  }, []);
+
+  // Read ?kod=XXXXXX from URL or restore active session PIN on mobile reload
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const urlParams = new URLSearchParams(window.location.search);
@@ -318,6 +385,16 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
     if (kodFromUrl && /^\d{6}$/.test(kodFromUrl)) {
       setPinDigits(kodFromUrl.split(''));
       connectToBoard(kodFromUrl);
+      return;
+    }
+    try {
+      const savedPin = sessionStorage.getItem('tahtaya_at_active_pin');
+      if (savedPin && /^\d{6}$/.test(savedPin)) {
+        setPinDigits(savedPin.split(''));
+        connectToBoard(savedPin);
+      }
+    } catch {
+      // safe
     }
   }, [connectToBoard]);
 
@@ -365,16 +442,18 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
 
   const handleDisconnect = () => {
     stopDocumentCamera();
-    if (connRef.current) {
-      connRef.current.close();
-      connRef.current = null;
+    if (transportRef.current) {
+      transportRef.current.destroy();
+      transportRef.current = null;
     }
-    if (peerRef.current) {
-      peerRef.current.destroy();
-      peerRef.current = null;
+    try {
+      sessionStorage.removeItem('tahtaya_at_active_pin');
+    } catch {
+      // safe
     }
     setIsConnected(false);
     setIsConnecting(false);
+    setIsReconnecting(false);
     setConnectedPin('');
     sounds.playTelegramDisconnect();
     addToast({
@@ -398,13 +477,83 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
     });
   };
 
-  // Bind live camera preview stream to video element when active
+  // Bind live camera preview stream and run MEB-safe adaptive frame streamer over HTTPS/WSS 443
   useEffect(() => {
-    if (isCameraActive && phonePreviewVideoRef.current && localStreamRef.current) {
+    if (!isCameraActive || !localStreamRef.current) return;
+
+    if (phonePreviewVideoRef.current) {
       phonePreviewVideoRef.current.srcObject = localStreamRef.current;
       phonePreviewVideoRef.current.play().catch(() => {});
     }
-  }, [isCameraActive]);
+
+    let cancelled = false;
+    const offscreenCanvas = document.createElement('canvas');
+
+    const streamNextFrame = () => {
+      if (cancelled || !localStreamRef.current) return;
+
+      const transport = transportRef.current;
+      const video = phonePreviewVideoRef.current;
+      const isUltra = cameraClarityModeRef.current === 'ultra';
+      const isHttpsFallback = transport?.getMode() === 'meb-https';
+
+      if (transport && video && video.readyState >= 2 && video.videoWidth > 0) {
+        // Generous backpressure buffer for Full HD single-pass WebP frames
+        if (transport.getBufferedAmount() < 512 * 1024) {
+          const maxDim = isUltra
+            ? isHttpsFallback
+              ? 1280
+              : 1600
+            : isHttpsFallback
+              ? 960
+              : 1120;
+          const quality = isUltra
+            ? isHttpsFallback
+              ? 0.86
+              : 0.90
+            : isHttpsFallback
+              ? 0.78
+              : 0.82;
+
+          const dataUrl = encodeSharpCameraFrame(
+            video,
+            cameraAspectModeRef.current,
+            maxDim,
+            quality,
+            offscreenCanvas
+          );
+
+          if (dataUrl) {
+            transport.send({
+              type: 'CAMERA_FRAME',
+              dataUrl,
+              aspectMode: cameraAspectModeRef.current,
+              timestamp: Date.now(),
+            });
+          }
+        }
+      }
+
+      const nextDelay = isUltra
+        ? isHttpsFallback
+          ? 210
+          : 110
+        : isHttpsFallback
+          ? 170
+          : 85;
+      cameraStreamLoopRef.current = setTimeout(streamNextFrame, nextDelay);
+    };
+
+    cameraStreamLoopRef.current = setTimeout(streamNextFrame, 120);
+
+    return () => {
+      cancelled = true;
+      if (cameraStreamLoopRef.current) {
+        clearTimeout(cameraStreamLoopRef.current);
+        cameraStreamLoopRef.current = null;
+      }
+    };
+  }, [isCameraActive, isConnected]);
 
   // Stream a File object to the smartboard in 64KB chunks (up to 200MB)
   const uploadFileObject = async (file: File) => {
@@ -478,12 +627,9 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
           fileName: file.name,
         });
 
-        // Flow control backpressure for WebRTC SCTP
-        const dc = (connRef.current as unknown as { dataChannel?: RTCDataChannel })?.dataChannel;
-        if (dc && dc.bufferedAmount > 128 * 1024) {
-          while (dc && dc.bufferedAmount > 32 * 1024) {
-            await new Promise((r) => setTimeout(r, 15));
-          }
+        // Flow control backpressure across WSS / HTTPS / WebRTC transports
+        if (transportRef.current) {
+          await transportRef.current.waitForDrain();
         } else if (chunkIndex % 12 === 0) {
           await new Promise((r) => setTimeout(r, 2));
         }
@@ -531,26 +677,22 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
   ) => {
     setCameraFacing(facing);
     setCameraAspectMode(aspectMode);
+    cameraAspectModeRef.current = aspectMode;
     localStreamRef.current = stream;
+    setIsTorchOn(false);
+    setCameraCapabilities(getCameraHardwareCapabilities(stream));
+    applyHighClarityCameraTrackSettings(stream).catch(() => {});
 
-    const targetPin = connectedPin || pinDigits.join('');
-    if (peerRef.current && targetPin && isConnected) {
-      const boardPeerId = `tahta-${targetPin}`;
-      const call = peerRef.current.call(boardPeerId, stream);
-      mediaCallRef.current = call;
-
+    if (isConnected) {
       sendMessage({ type: 'SET_CAMERA_ASPECT', aspectMode });
-
-      call.on('close', () => {
-        setIsCameraActive(false);
-      });
+      sendMessage({ type: 'CAMERA_STREAM_START', aspectMode });
     }
 
     setIsCameraActive(true);
     addToast({
       type: 'info',
-      title: `Kamera Yayında (${getCameraAspectOption(aspectMode).shortLabel})`,
-      message: 'Telefon kamerasından canlı video akışı tahtaya yansıtılıyor.',
+      title: `Ultra Net Kamera Yayında (${getCameraAspectOption(aspectMode).shortLabel})`,
+      message: 'Full HD canlı doküman yayını sürekli odaklama ile tahtaya aktarılıyor.',
     });
   };
 
@@ -571,8 +713,9 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: facing },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30, max: 60 },
           ...(targetRatio ? { aspectRatio: { ideal: targetRatio } } : {}),
         },
         audio: false,
@@ -587,15 +730,45 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
   };
 
   const stopDocumentCamera = () => {
+    if (cameraStreamLoopRef.current) {
+      clearTimeout(cameraStreamLoopRef.current);
+      cameraStreamLoopRef.current = null;
+    }
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => track.stop());
       localStreamRef.current = null;
     }
-    if (mediaCallRef.current) {
-      mediaCallRef.current.close();
-      mediaCallRef.current = null;
-    }
+    setIsTorchOn(false);
+    setCameraCapabilities({ supportsTorch: false, supportsFocus: false });
+    sendMessage({ type: 'CAMERA_STREAM_STOP' });
     setIsCameraActive(false);
+  };
+
+  const handleRefocusCamera = async () => {
+    triggerHaptic(20);
+    const refocused = await triggerSingleShotRefocus(localStreamRef.current);
+    addToast({
+      type: 'info',
+      title: refocused ? 'Odak Yenilendi' : 'Otomatik Odak Aktif',
+      message: refocused
+        ? 'Kamera lensi belgeye yeniden netlendi.'
+        : 'Cihaz kamerası sürekli otomatik odaklama modunda çalışıyor.',
+    });
+  };
+
+  const handleToggleTorch = async () => {
+    triggerHaptic(25);
+    const nextState = !isTorchOn;
+    const ok = await toggleCameraTorch(localStreamRef.current, nextState);
+    if (ok) {
+      setIsTorchOn(nextState);
+    } else {
+      addToast({
+        type: 'warning',
+        title: 'Flaş Kullanılamıyor',
+        message: 'Bu kamera modunda flaş ışığı tarayıcı tarafından desteklenmiyor.',
+      });
+    }
   };
 
   const switchCameraFacing = async () => {
@@ -615,7 +788,7 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
     try {
       const canvas = renderFramedVideoCanvas(phonePreviewVideoRef.current, cameraAspectMode);
       if (canvas) {
-        const snapshot = canvas.toDataURL('image/jpeg', 0.85);
+        const snapshot = canvas.toDataURL('image/jpeg', 0.96);
         sendMessage({
           type: 'FREEZE_CAMERA_COMMAND',
           active: true,
@@ -624,8 +797,8 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
         stopDocumentCamera();
         addToast({
           type: 'image',
-          title: 'Kare Donduruldu',
-          message: 'Anlık görüntü donduruldu ve tahtaya kaydedildi.',
+          title: 'Ultra Net Kare Donduruldu',
+          message: 'Yüksek çözünürlüklü anlık görüntü tahtaya sabitlendi.',
         });
       }
     } catch (err) {
@@ -808,14 +981,26 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
           )}
 
           {isConnected ? (
-            <button
-              onClick={handleDisconnect}
-              className="min-h-[38px] flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-[#10b981] text-xs font-semibold cursor-pointer"
-              title="Bağlantıyı Kes"
-            >
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-              <span className="font-mono font-bold">{connectedPin}</span>
-            </button>
+            isReconnecting ? (
+              <button
+                type="button"
+                onClick={() => transportRef.current?.reconnectNow()}
+                className="min-h-[38px] flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 text-xs font-semibold cursor-pointer"
+                title="Yeniden bağlanılıyor — hemen denemek için dokunun"
+              >
+                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>Yenileniyor...</span>
+              </button>
+            ) : (
+              <button
+                onClick={handleDisconnect}
+                className="min-h-[38px] flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-[#10b981] text-xs font-semibold cursor-pointer"
+                title="Bağlantıyı Kes"
+              >
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                <span className="font-mono font-bold">{connectedPin}</span>
+              </button>
+            )
           ) : (
             <div className="min-h-[38px] flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-[#e5933a] bg-amber-500/10 border border-amber-500/25 px-2.5 py-1 rounded-xl font-semibold">
               <WifiOff className="w-3.5 h-3.5 shrink-0" />
@@ -1102,16 +1287,41 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
                     </div>
 
                     {isCameraActive && (
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                         <button
+                          type="button"
                           onClick={handleFreezeCameraFrame}
-                          title="Kareyi Dondur ve Tahtada Sabitle"
-                          className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-1 transition-colors cursor-pointer"
+                          title="Kareyi Ultra Net Dondur ve Tahtada Sabitle"
+                          className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-1 transition-colors cursor-pointer"
                         >
                           <Aperture className="w-3.5 h-3.5" />
                           <span>Dondur</span>
                         </button>
                         <button
+                          type="button"
+                          onClick={handleRefocusCamera}
+                          title="Belgeye Yeniden Odakla"
+                          className="min-w-[38px] min-h-[38px] px-2 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-[#0284c7] dark:text-[#38bdf8] font-bold text-xs flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                        >
+                          <Focus className="w-3.5 h-3.5" />
+                          <span className="hidden xs:inline">Odakla</span>
+                        </button>
+                        {cameraCapabilities.supportsTorch && (
+                          <button
+                            type="button"
+                            onClick={handleToggleTorch}
+                            title={isTorchOn ? 'Flaşı Kapat' : 'Belgeyi Aydınlat (Flaş)'}
+                            className={`min-w-[38px] min-h-[38px] p-2 rounded-xl border flex items-center justify-center transition-colors cursor-pointer ${
+                              isTorchOn
+                                ? 'bg-amber-400 border-amber-500 text-slate-950 shadow-xs'
+                                : 'bg-slate-100 dark:bg-[#10243b] hover:bg-slate-200 dark:hover:bg-[#15304f] border-slate-200 dark:border-[#193654] text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            <Flashlight className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
                           onClick={switchCameraFacing}
                           title="Kamera Değiştir (Ön/Arka)"
                           className="min-w-[38px] min-h-[38px] p-2 rounded-xl bg-slate-100 dark:bg-[#10243b] hover:bg-slate-200 dark:hover:bg-[#15304f] border border-slate-200 dark:border-[#193654] text-slate-700 dark:text-slate-300 flex items-center justify-center cursor-pointer"
@@ -1120,6 +1330,40 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
                         </button>
                       </div>
                     )}
+                  </div>
+
+                  {/* Clarity Quality Mode Selector (Ultra Net vs Akıcı) */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-[#071322] border border-slate-200 dark:border-[#193654]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic(15);
+                        setCameraClarityMode('ultra');
+                      }}
+                      className={`min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                        cameraClarityMode === 'ultra'
+                          ? 'bg-[#0284c7] text-white shadow-xs'
+                          : 'text-slate-600 dark:text-[#8ba3bd] hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                      <span>Ultra Net (Full HD)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic(15);
+                        setCameraClarityMode('smooth');
+                      }}
+                      className={`min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                        cameraClarityMode === 'smooth'
+                          ? 'bg-[#0284c7] text-white shadow-xs'
+                          : 'text-slate-600 dark:text-[#8ba3bd] hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      <Zap className="w-3.5 h-3.5 shrink-0" />
+                      <span>Akıcı (HD)</span>
+                    </button>
                   </div>
 
                   {/* Camera Framing / Aspect Ratio Selector */}
@@ -1145,7 +1389,11 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
                   </div>
 
                   {isCameraActive && (
-                    <div className="w-full rounded-xl bg-black border border-[#e54c4c]/50 p-1 flex items-center justify-center overflow-hidden">
+                    <div
+                      onClick={handleRefocusCamera}
+                      title="Netlemek için görüntüye dokunun"
+                      className="w-full rounded-xl bg-black border border-[#e54c4c]/50 p-1 flex items-center justify-center overflow-hidden cursor-pointer"
+                    >
                       <div className={`relative w-full ${getCameraPreviewBoxClass(cameraAspectMode)} bg-black rounded-lg overflow-hidden`}>
                         <video
                           ref={phonePreviewVideoRef}
@@ -1156,7 +1404,13 @@ export const KumandaPage: React.FC<KumandaPageProps> = ({ onNavigate, isEmbedded
                         />
                         <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-[#e54c4c] text-white text-[10px] font-bold animate-pulse flex items-center gap-1">
                           <span className="w-1.5 h-1.5 rounded-full bg-white" />
-                          <span>Canlı · {getCameraAspectOption(cameraAspectMode).badge}</span>
+                          <span>
+                            Canlı · {cameraClarityMode === 'ultra' ? 'ULTRA NET' : 'HD'} · {getCameraAspectOption(cameraAspectMode).badge}
+                          </span>
+                        </div>
+                        <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-black/65 backdrop-blur-xs text-white/90 text-[10px] font-medium flex items-center gap-1">
+                          <Focus className="w-3 h-3 text-sky-300" />
+                          <span>Odak için dokun</span>
                         </div>
                       </div>
                     </div>

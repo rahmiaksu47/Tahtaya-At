@@ -17,6 +17,7 @@ import {
 import { CameraAspectMode } from '../types/protocol';
 import {
   CAMERA_ASPECT_OPTIONS,
+  applyHighClarityCameraTrackSettings,
   getCameraAspectOption,
   getCameraPreviewBoxClass,
   renderFramedVideoCanvas,
@@ -44,7 +45,7 @@ export const CameraPermissionModal: React.FC<CameraPermissionModalProps> = ({
   initialAspectMode = '16:9',
 }) => {
   const [facing, setFacing] = useState<'environment' | 'user'>(initialFacing);
-  const [resolution, setResolution] = useState<'720p' | '1080p'>('720p');
+  const [resolution, setResolution] = useState<'720p' | '1080p' | '4k'>('1080p');
   const [mode, setMode] = useState<'live-stream' | 'photo-snap'>(initialMode);
   const [aspectMode, setAspectMode] = useState<CameraAspectMode>(initialAspectMode);
   const [status, setStatus] = useState<PermissionStatusState>('prompt');
@@ -116,8 +117,8 @@ export const CameraPermissionModal: React.FC<CameraPermissionModalProps> = ({
     setStatus('requesting');
     setErrorDetail(null);
 
-    const widthIdeal = resolution === '1080p' ? 1920 : 1280;
-    const heightIdeal = resolution === '1080p' ? 1080 : 720;
+    const widthIdeal = resolution === '4k' ? 3840 : resolution === '1080p' ? 1920 : 1280;
+    const heightIdeal = resolution === '4k' ? 2160 : resolution === '1080p' ? 1080 : 720;
     const targetRatio = getCameraAspectOption(aspectMode).targetRatio;
 
     try {
@@ -129,6 +130,7 @@ export const CameraPermissionModal: React.FC<CameraPermissionModalProps> = ({
         facingMode: { ideal: targetFacing },
         width: { ideal: widthIdeal },
         height: { ideal: heightIdeal },
+        frameRate: { ideal: 30, max: 60 },
         ...(targetRatio ? { aspectRatio: { ideal: targetRatio } } : {}),
       };
 
@@ -136,6 +138,8 @@ export const CameraPermissionModal: React.FC<CameraPermissionModalProps> = ({
         video: videoConstraints,
         audio: false,
       });
+
+      await applyHighClarityCameraTrackSettings(stream);
 
       setPreviewStream(stream);
       setStatus('granted');
@@ -186,7 +190,7 @@ export const CameraPermissionModal: React.FC<CameraPermissionModalProps> = ({
         }
       },
       'image/jpeg',
-      0.92
+      0.96
     );
   };
 
@@ -368,30 +372,44 @@ export const CameraPermissionModal: React.FC<CameraPermissionModalProps> = ({
                 <div>
                   <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-[#8ba3bd] flex items-center gap-1.5 mb-1.5">
                     <Settings2 className="w-3.5 h-3.5 text-[#0284c7] dark:text-[#38bdf8]" />
-                    <span>Aktarım Çözünürlüğü</span>
+                    <span>Netlik &amp; Çözünürlük</span>
                   </label>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-3 gap-1.5">
                     <button
                       type="button"
                       onClick={() => setResolution('720p')}
-                      className={`min-h-[44px] py-2 px-3 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                      className={`min-h-[46px] py-1.5 px-2 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center ${
                         resolution === '720p'
                           ? 'bg-[#0284c7]/10 dark:bg-[#0284c7]/20 border-[#0284c7] text-[#0284c7] dark:text-[#38bdf8]'
                           : 'bg-slate-50 dark:bg-[#071322] border-slate-200 dark:border-[#193654] text-slate-600 dark:text-[#8ba3bd]'
                       }`}
                     >
-                      HD 720p (Akıcı 60 FPS)
+                      <span className="text-xs font-bold leading-tight">HD 720p</span>
+                      <span className="text-[10px] opacity-80 leading-tight mt-0.5">Hızlı</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setResolution('1080p')}
-                      className={`min-h-[44px] py-2 px-3 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                      className={`min-h-[46px] py-1.5 px-2 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center ${
                         resolution === '1080p'
                           ? 'bg-[#0284c7]/10 dark:bg-[#0284c7]/20 border-[#0284c7] text-[#0284c7] dark:text-[#38bdf8]'
                           : 'bg-slate-50 dark:bg-[#071322] border-slate-200 dark:border-[#193654] text-slate-600 dark:text-[#8ba3bd]'
                       }`}
                     >
-                      Full HD 1080p (Detaylı)
+                      <span className="text-xs font-bold leading-tight">Full HD</span>
+                      <span className="text-[10px] opacity-80 leading-tight mt-0.5">Çok Net (Önerilen)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setResolution('4k')}
+                      className={`min-h-[46px] py-1.5 px-2 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center ${
+                        resolution === '4k'
+                          ? 'bg-[#0284c7]/10 dark:bg-[#0284c7]/20 border-[#0284c7] text-[#0284c7] dark:text-[#38bdf8]'
+                          : 'bg-slate-50 dark:bg-[#071322] border-slate-200 dark:border-[#193654] text-slate-600 dark:text-[#8ba3bd]'
+                      }`}
+                    >
+                      <span className="text-xs font-bold leading-tight">Ultra 4K</span>
+                      <span className="text-[10px] opacity-80 leading-tight mt-0.5">Maks. Detay</span>
                     </button>
                   </div>
                 </div>

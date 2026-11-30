@@ -73,6 +73,9 @@ export type PeerMessage =
   | { type: 'SET_BG_MODE'; mode: BoardBackgroundMode }
   | { type: 'SET_DOC_FILTER'; filter: DocumentFilterMode }
   | { type: 'SET_CAMERA_ASPECT'; aspectMode: CameraAspectMode }
+  | { type: 'CAMERA_STREAM_START'; aspectMode: CameraAspectMode }
+  | { type: 'CAMERA_FRAME'; dataUrl: string; aspectMode?: CameraAspectMode; timestamp: number }
+  | { type: 'CAMERA_STREAM_STOP' }
   | { type: 'QUICK_NOTE'; text: string; sender?: string }
   | { type: 'NAVIGATE_MEDIA'; direction: 'prev' | 'next' | number }
   | { type: 'ZOOM'; delta: number }

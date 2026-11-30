@@ -1,7 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import type Peer from 'peerjs';
-import type { DataConnection, MediaConnection } from 'peerjs';
 import confetti from 'canvas-confetti';
 import { 
   Wifi, 
@@ -46,7 +44,8 @@ import {
   RotateCcw,
   Menu,
   Home,
-  Smartphone
+  Smartphone,
+  Sparkles
 } from 'lucide-react';
 import { WhiteboardCanvas } from '../components/WhiteboardCanvas';
 import { PDFViewer } from '../components/PDFViewer';
@@ -58,6 +57,7 @@ import { CameraPermissionModal } from '../components/CameraPermissionModal';
 import { ThemeToggle } from '../context/ThemeContext';
 import { sounds } from '../utils/audio';
 import { downloadMediaItemToComputer } from '../utils/fileDownloader';
+import { RoomTransportClient } from '../utils/roomTransport';
 import {
   CAMERA_ASPECT_OPTIONS,
   getCameraAspectOption,
@@ -88,14 +88,12 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
   const boardRootRef = useRef<HTMLDivElement | null>(null);
   // Room code: 6-digit random number
   const [roomPin, setRoomPin] = useState<string>('');
-  const [peerId, setPeerId] = useState<string>('');
-  const [, setPeerInstance] = useState<Peer | null>(null);
 
-  // Connection states
+  // Connection states (MEB Fatih HTTPS/WSS 443 Relay + automatic fallback)
   const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'waiting' | 'connected' | 'error'>('connecting');
   const [connectedDevice, setConnectedDevice] = useState<string | null>(null);
-  const [, setActiveConnection] = useState<DataConnection | null>(null);
-  const activeConnRef = useRef<DataConnection | null>(null);
+  const transportRef = useRef<RoomTransportClient | null>(null);
+  const isPeerConnectedRef = useRef<boolean>(false);
 
   // Live Bi-directional Synced Strokes (drawn on phone or smartboard)
   const [syncedStrokes, setSyncedStrokes] = useState<SyncedStroke[]>([]);
@@ -137,6 +135,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
   const [isPanDragging, setIsPanDragging] = useState<boolean>(false);
   const panDragStartRef = useRef<{ x: number; y: number; origX: number; origY: number } | null>(null);
   const [docFilter, setDocFilter] = useState<DocumentFilterMode>('normal');
+  const [isCameraSharpBoost, setIsCameraSharpBoost] = useState<boolean>(true);
 
   useEffect(() => {
     zoomLevelRef.current = zoomLevel;
@@ -161,16 +160,21 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
     setPanOffset({ x: 0, y: 0 });
   }, []);
 
-  // Live Camera stream
+  // Live Camera stream (local board camera OR MEB-safe relayed teacher phone camera)
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const [remoteCameraFrame, setRemoteCameraFrame] = useState<string | null>(null);
   const [cameraAspectMode, setCameraAspectMode] = useState<CameraAspectMode>('16:9');
   const cameraStreamRef = useRef<MediaStream | null>(null);
+  const remoteCameraFrameRef = useRef<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const activeCallRef = useRef<MediaConnection | null>(null);
 
   useEffect(() => {
     cameraStreamRef.current = cameraStream;
   }, [cameraStream]);
+
+  useEffect(() => {
+    remoteCameraFrameRef.current = remoteCameraFrame;
+  }, [remoteCameraFrame]);
 
   // Interactive Laser pointer
   const [laser, setLaser] = useState<LaserPointerData | null>(null);
@@ -257,11 +261,11 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
   const [pickedStudent, setPickedStudent] = useState<string | null>(null);
   const [pickedNumber, setPickedNumber] = useState<number | null>(null);
 
-  // Send message over WebRTC DataChannel to mobile remote
+  // Send message over MEB-safe HTTPS/WSS transport to mobile remote
   const sendToRemote = useCallback((msg: PeerMessage) => {
-    if (activeConnRef.current && activeConnRef.current.open) {
+    if (transportRef.current && isPeerConnectedRef.current) {
       try {
-        activeConnRef.current.send(msg);
+        transportRef.current.send(msg);
       } catch (err) {
         console.warn('Failed to send to remote:', err);
       }
@@ -270,7 +274,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
 
   // Broadcast current board status so teacher phone displays live sync
   const broadcastBoardState = useCallback(() => {
-    if (!activeConnRef.current || !activeConnRef.current.open) return;
+    if (!transportRef.current || !isPeerConnectedRef.current) return;
     const current = activeMediaIndex >= 0 && activeMediaIndex < mediaItems.length ? mediaItems[activeMediaIndex] : null;
     const displayMediaName = current
       ? current.type === 'pdf' && (current.totalPages || 1) > 1
@@ -292,11 +296,16 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
       docFilter,
     };
     try {
-      activeConnRef.current.send(msg);
+      transportRef.current.send(msg);
     } catch {
       // safe
     }
   }, [activeMediaIndex, mediaItems, rotation, zoomLevel, timerState.isRunning, timerState.timeLeft, isBlackout, bgMode, docFilter]);
+
+  const broadcastBoardStateRef = useRef(broadcastBoardState);
+  useEffect(() => {
+    broadcastBoardStateRef.current = broadcastBoardState;
+  }, [broadcastBoardState]);
 
   // Sync state whenever board properties change
   useEffect(() => {
@@ -332,7 +341,6 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
   useEffect(() => {
     const randomPin = Math.floor(100000 + Math.random() * 900000).toString();
     setRoomPin(randomPin);
-    setPeerId(`tahta-${randomPin}`);
   }, []);
 
   // Compute mobile remote URL
@@ -387,6 +395,24 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
         type: current.type === 'pdf' ? 'pdf' : 'image',
         title: 'Dosya Tahtaya İndirildi',
         message: `"${current.originalFileName || current.name}" akıllı tahtaya kaydedildi.`,
+      });
+      return;
+    }
+
+    if (remoteCameraFrameRef.current) {
+      await downloadMediaItemToComputer({
+        id: `cam-${Date.now()}`,
+        name: `dokuman-kamerasi-${Date.now()}.jpg`,
+        originalFileName: `dokuman-kamerasi-${Date.now()}.jpg`,
+        type: 'image',
+        dataUrl: remoteCameraFrameRef.current,
+        timestamp: Date.now(),
+      });
+      sounds.playClick();
+      addToast({
+        type: 'image',
+        title: 'Kamera Görüntüsü Tahtaya İndirildi',
+        message: 'Canlı doküman kamerası karesi akıllı tahtaya indirildi.',
       });
       return;
     }
@@ -543,132 +569,90 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
     }, 500);
   };
 
-  // Initialize PeerJS
+  // Initialize MEB Fatih Firewall-Safe Room Transport (HTTPS/WSS 443 -> Pure-HTTPS Fallback)
   useEffect(() => {
-    if (!peerId) return;
+    if (!roomPin) return;
 
-    let peer: Peer | null = null;
     let isMounted = true;
-
-    const setupPeer = async () => {
-      try {
-        const { default: PeerClass } = await import('peerjs');
-
-        if (!isMounted) return;
-
-        peer = new PeerClass(peerId, {
-          debug: 1,
-          config: {
-            iceServers: [
-              { urls: 'stun:stun.l.google.com:19302' },
-              { urls: 'stun:global.stun.twilio.com:3478' },
-            ],
-          },
-        });
-
-        peer.on('open', () => {
+    const transport = new RoomTransportClient({
+      pin: roomPin,
+      role: 'tahta',
+      events: {
+        onReady: () => {
           if (!isMounted) return;
           setConnectionStatus('waiting');
-          setPeerInstance(peer);
-        });
+        },
+        onPeerConnected: () => {
+          if (!isMounted) return;
+          isPeerConnectedRef.current = true;
+          setConnectionStatus('connected');
+          sounds.playTelegramConnect();
+          confetti({
+            particleCount: 80,
+            spread: 60,
+            origin: { y: 0.65 },
+          });
 
-        peer.on('connection', (conn) => {
-          setActiveConnection(conn);
-          activeConnRef.current = conn;
+          addToast({
+            type: 'connect',
+            title: 'Yeni Kumanda Bağlandı',
+            message: 'Öğretmen telefonu MEB güvenli HTTPS/443 köprüsüyle bağlandı. Kontroller aktif.',
+            deviceName: 'Mobil Kumanda',
+          });
 
-          conn.on('open', () => {
+          broadcastBoardStateRef.current();
+        },
+        onPeerDisconnected: () => {
+          if (!isMounted) return;
+          isPeerConnectedRef.current = false;
+          setConnectionStatus('waiting');
+          setConnectedDevice(null);
+          setLaser(null);
+          setRemoteCameraFrame(null);
+          sounds.playTelegramDisconnect();
+
+          addToast({
+            type: 'disconnect',
+            title: 'Kumanda Bağlantısı Kesildi',
+            message: 'Öğretmen cihazı ayrıldı. Tahta yeni bağlantı için hazır bekliyor.',
+            deviceName: 'Bağlantı Kapandı',
+          });
+        },
+        onReconnected: () => {
+          if (!isMounted) return;
+          if (isPeerConnectedRef.current) {
             setConnectionStatus('connected');
-            sounds.playTelegramConnect();
-            confetti({
-              particleCount: 80,
-              spread: 60,
-              origin: { y: 0.65 },
-            });
-
-            addToast({
-              type: 'connect',
-              title: 'Yeni Kumanda Bağlandı',
-              message: 'Öğretmen telefonu WebRTC doğrudan P2P kanalıyla bağlandı. Kontroller aktif.',
-              deviceName: 'Mobil Kumanda',
-            });
-
-            // Initial sync to phone remote
-            broadcastBoardState();
-          });
-
-          conn.on('data', (raw: unknown) => {
-            const data = raw as PeerMessage;
-            handleIncomingMessageRef.current(data);
-          });
-
-          conn.on('close', () => {
-            if (activeConnRef.current && activeConnRef.current !== conn) return;
+            broadcastBoardStateRef.current();
+          } else {
             setConnectionStatus('waiting');
-            setConnectedDevice(null);
-            setActiveConnection(null);
-            activeConnRef.current = null;
-            setLaser(null);
-            sounds.playTelegramDisconnect();
-
-            addToast({
-              type: 'disconnect',
-              title: 'Kumanda Bağlantısı Kesildi',
-              message: 'Öğretmen cihazı ayrıldı. Tahta yeni bağlantı için hazır bekliyor.',
-              deviceName: 'Bağlantı Kapandı',
-            });
-          });
-
-          conn.on('error', (err) => {
-            console.error('Conn error:', err);
-          });
-        });
-
-        // Handle incoming live document camera stream
-        peer.on('call', (call) => {
-          activeCallRef.current = call;
-          call.answer();
-
-          call.on('stream', (remoteStream) => {
-            setCameraStream(remoteStream);
-            sounds.playReceive();
-            addToast({
-              type: 'info',
-              title: 'Canlı Doküman Kamerası',
-              message: 'Telefon kamerasından canlı video yayını başlatıldı.',
-            });
-          });
-
-          call.on('close', () => {
-            setCameraStream(null);
-          });
-
-          call.on('error', (err) => {
-            console.error('Call error:', err);
-            setCameraStream(null);
-          });
-        });
-
-        peer.on('error', (err) => {
-          console.error('Peer error:', err);
-          if (err.type === 'unavailable-id') {
+          }
+        },
+        onMessage: (data) => {
+          if (!isMounted) return;
+          handleIncomingMessageRef.current(data);
+        },
+        onError: (code) => {
+          if (!isMounted) return;
+          if (code === 'unavailable-id') {
             const newPin = Math.floor(100000 + Math.random() * 900000).toString();
             setRoomPin(newPin);
-            setPeerId(`tahta-${newPin}`);
           }
-        });
-      } catch (err) {
-        console.error('Failed to init PeerJS:', err);
-      }
-    };
+        },
+      },
+    });
 
-    setupPeer();
+    transportRef.current = transport;
+    transport.start();
 
     return () => {
       isMounted = false;
-      if (activeCallRef.current) activeCallRef.current.close();
-      if (peer) peer.destroy();
+      isPeerConnectedRef.current = false;
+      transport.destroy();
+      if (transportRef.current === transport) {
+        transportRef.current = null;
+      }
     };
-  }, [peerId, addToast]);
+  }, [roomPin, addToast]);
 
   // Bind video element when camera stream changes
   useEffect(() => {
@@ -995,7 +979,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
             el = el.parentElement;
           }
 
-          if (!scrolledContainer && zoomLevelRef.current > 1 && (mediaItemsRef.current.length > 0 || cameraStreamRef.current)) {
+          if (!scrolledContainer && zoomLevelRef.current > 1 && (mediaItemsRef.current.length > 0 || cameraStreamRef.current || remoteCameraFrameRef.current)) {
             nudgePan(-msg.deltaX, -msg.deltaY);
           } else if (!scrolledContainer && mediaItemsRef.current.length > 0) {
             scrollAccumRef.current += msg.deltaY;
@@ -1025,6 +1009,31 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
 
       case 'SET_CAMERA_ASPECT':
         setCameraAspectMode(msg.aspectMode);
+        break;
+
+      case 'CAMERA_STREAM_START':
+        setCameraAspectMode(msg.aspectMode);
+        setRotation(0);
+        setZoomLevel(1);
+        setPanOffset({ x: 0, y: 0 });
+        setIsPanMode(false);
+        sounds.playReceive();
+        addToast({
+          type: 'info',
+          title: 'Canlı Doküman Kamerası',
+          message: 'Telefon kamerasından canlı yayın başlatıldı.',
+        });
+        break;
+
+      case 'CAMERA_FRAME':
+        if (msg.aspectMode) {
+          setCameraAspectMode(msg.aspectMode);
+        }
+        setRemoteCameraFrame(msg.dataUrl);
+        break;
+
+      case 'CAMERA_STREAM_STOP':
+        setRemoteCameraFrame(null);
         break;
 
       case 'TIMER_COMMAND':
@@ -1076,6 +1085,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
             cameraStream.getTracks().forEach((t) => t.stop());
             setCameraStream(null);
           }
+          setRemoteCameraFrame(null);
           sounds.playReceive();
           addToast({
             type: 'image',
@@ -1117,7 +1127,9 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
 
       case 'DRAW_STROKE':
         setIncomingPoint(null);
-        setSyncedStrokes((prev) => [...prev, msg.stroke]);
+        setSyncedStrokes((prev) =>
+          prev.some((s) => s.id === msg.stroke.id) ? prev : [...prev, msg.stroke]
+        );
         break;
 
       case 'DRAW_UNDO':
@@ -1141,6 +1153,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
       cameraStream.getTracks().forEach((t) => t.stop());
       setCameraStream(null);
     }
+    setRemoteCameraFrame(null);
     setMediaItems([]);
     setActiveMediaIndex(-1);
     setRotation(0);
@@ -1185,6 +1198,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
   const currentMedia = activeMediaIndex >= 0 && activeMediaIndex < mediaItems.length 
     ? mediaItems[activeMediaIndex] 
     : null;
+  const hasLiveCamera = Boolean(cameraStream || remoteCameraFrame);
 
   const getFilterStyle = (): React.CSSProperties => {
     switch (docFilter) {
@@ -1201,6 +1215,15 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
     }
   };
 
+  const getCameraFilterStyle = (): React.CSSProperties => {
+    const baseFilter = getFilterStyle().filter || '';
+    const sharpFilter = isCameraSharpBoost
+      ? 'url(#tahta-camera-sharpen) contrast(1.06)'
+      : '';
+    const combined = [sharpFilter, baseFilter].filter(Boolean).join(' ');
+    return combined ? { filter: combined } : {};
+  };
+
   return (
     <div
       ref={boardRootRef}
@@ -1208,6 +1231,18 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
         isEmbedded ? 'w-full h-full' : 'w-full h-[100dvh]'
       } overflow-hidden bg-[#f8fafc] dark:bg-[#071322] text-slate-900 dark:text-[#f1f5f9] flex flex-col select-none font-sans transition-colors duration-200`}
     >
+      {/* Hidden GPU SVG Unsharp-Mask Filter for Crystal-Clear Document Camera Text */}
+      <svg className="absolute w-0 h-0 pointer-events-none" aria-hidden="true">
+        <defs>
+          <filter id="tahta-camera-sharpen">
+            <feConvolveMatrix
+              order="3"
+              preserveAlpha="true"
+              kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0"
+            />
+          </filter>
+        </defs>
+      </svg>
       {/* Hidden Local File Input for 200MB PDF / Image / Video opening directly on Board */}
       <input
         ref={boardFileInputRef}
@@ -1452,22 +1487,25 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
 
           <button
             onClick={() => {
-              if (cameraStream) {
-                cameraStream.getTracks().forEach((t) => t.stop());
-                setCameraStream(null);
+              if (cameraStream || remoteCameraFrame) {
+                if (cameraStream) {
+                  cameraStream.getTracks().forEach((t) => t.stop());
+                  setCameraStream(null);
+                }
+                setRemoteCameraFrame(null);
               } else {
                 setIsBoardCameraModalOpen(true);
               }
             }}
             className={`min-h-[36px] px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
-              cameraStream
+              hasLiveCamera
                 ? 'bg-[#e54c4c] text-white shadow-xs'
                 : 'text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-[#071322]'
             }`}
             title="Kamera Erişim İzni & Canlı Doküman Kamerası"
           >
-            <Camera className={`w-3.5 h-3.5 ${cameraStream ? 'text-white' : 'text-emerald-600 dark:text-[#10b981]'}`} />
-            <span className="hidden xl:inline">{cameraStream ? 'Kamerayı Kapat' : 'Kamera'}</span>
+            <Camera className={`w-3.5 h-3.5 ${hasLiveCamera ? 'text-white' : 'text-emerald-600 dark:text-[#10b981]'}`} />
+            <span className="hidden xl:inline">{hasLiveCamera ? 'Kamerayı Kapat' : 'Kamera'}</span>
           </button>
 
           <div className="h-4 w-px bg-slate-200 dark:bg-[#193654] mx-0.5" />
@@ -1673,21 +1711,24 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
                 type="button"
                 onClick={() => {
                   setIsMobileMenuOpen(false);
-                  if (cameraStream) {
-                    cameraStream.getTracks().forEach((t) => t.stop());
-                    setCameraStream(null);
+                  if (cameraStream || remoteCameraFrame) {
+                    if (cameraStream) {
+                      cameraStream.getTracks().forEach((t) => t.stop());
+                      setCameraStream(null);
+                    }
+                    setRemoteCameraFrame(null);
                   } else {
                     setIsBoardCameraModalOpen(true);
                   }
                 }}
                 className={`min-h-[46px] px-3 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border ${
-                  cameraStream
+                  hasLiveCamera
                     ? 'bg-[#e54c4c] text-white border-[#e54c4c]'
                     : 'bg-slate-100 dark:bg-[#10243b] border-slate-200 dark:border-[#193654] text-slate-800 dark:text-slate-200'
                 }`}
               >
-                <Camera className="w-4 h-4 text-emerald-500" />
-                <span>{cameraStream ? 'Kamerayı Kapat' : 'Canlı Kamera'}</span>
+                <Camera className={`w-4 h-4 ${hasLiveCamera ? 'text-white' : 'text-emerald-500'}`} />
+                <span>{hasLiveCamera ? 'Kamerayı Kapat' : 'Canlı Kamera'}</span>
               </button>
 
               <button
@@ -1704,7 +1745,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
               </button>
             </div>
 
-            {(currentMedia || cameraStream) && (
+            {(currentMedia || hasLiveCamera) && (
               <button
                 type="button"
                 onClick={() => {
@@ -1828,12 +1869,12 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
       {/* Main Interactive Stage */}
       <main
         onWheel={(e) => {
-          if ((currentMedia || cameraStream) && zoomLevel > 1) {
+          if ((currentMedia || hasLiveCamera) && zoomLevel > 1) {
             nudgePan(-e.deltaX, -e.deltaY);
           }
         }}
         className={`relative flex-1 w-full min-h-0 flex justify-center ${
-          !currentMedia && !cameraStream
+          !currentMedia && !hasLiveCamera
             ? 'overflow-y-auto items-start lg:items-center py-4 sm:py-6 px-3 sm:px-6'
             : 'overflow-hidden items-center'
         }`}
@@ -1852,7 +1893,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
         />
 
         {/* 1. WAITING / IDLE STAGE */}
-        {!currentMedia && !cameraStream && (
+        {!currentMedia && !hasLiveCamera && (
           <div className={`relative ${bgMode === 'transparent' ? 'z-[25]' : 'z-10'} max-w-4xl w-full p-4 sm:p-8 rounded-2xl sm:rounded-3xl bg-white dark:bg-[#0b1a2d]/98 border border-slate-200 dark:border-[#193654] shadow-xl flex flex-col lg:flex-row items-center gap-5 lg:gap-8 my-auto animate-in zoom-in-95 duration-200`}>
             {/* Left: QR Code Card */}
             <div className="w-full sm:w-auto flex flex-col items-center text-center p-4 sm:p-6 bg-slate-50 dark:bg-[#071322] border border-slate-200 dark:border-[#193654] rounded-2xl shrink-0">
@@ -1987,35 +2028,54 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
           </div>
         )}
 
-        {/* 2. LIVE DOCUMENT CAMERA STREAM (Multi-Aspect Framing) */}
-        {cameraStream && (
+        {/* 2. LIVE DOCUMENT CAMERA STREAM (Local Webcam or MEB-Safe Relayed Teacher Phone Camera) */}
+        {hasLiveCamera && (
           <div
             className="absolute inset-0 flex items-center justify-center overflow-hidden z-10 bg-black"
             style={{ containerType: 'size' }}
           >
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              className={`${getCameraVideoClassName(cameraAspectMode, rotation)} shadow-2xl ${
-                isPanDragging ? 'transition-none' : 'transition-transform duration-200'
-              }`}
-              style={{
-                transform: `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) rotate(${rotation}deg) scale(${zoomLevel}) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1})`,
-                ...getFilterStyle(),
-              }}
-            />
+            {cameraStream ? (
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className={`${getCameraVideoClassName(cameraAspectMode, rotation)} shadow-2xl ${
+                  isPanDragging ? 'transition-none' : 'transition-transform duration-200'
+                }`}
+                style={{
+                  transform: `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) rotate(${rotation}deg) scale(${zoomLevel}) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1})`,
+                  ...getCameraFilterStyle(),
+                }}
+              />
+            ) : (
+              remoteCameraFrame && (
+                <img
+                  src={remoteCameraFrame}
+                  alt="Canlı Doküman Kamerası"
+                  className={`${getCameraVideoClassName(cameraAspectMode, rotation)} shadow-2xl ${
+                    isPanDragging ? 'transition-none' : 'transition-transform duration-200'
+                  }`}
+                  style={{
+                    transform: `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) rotate(${rotation}deg) scale(${zoomLevel}) scaleX(${flipH ? -1 : 1}) scaleY(${flipV ? -1 : 1})`,
+                    ...getCameraFilterStyle(),
+                  }}
+                />
+              )
+            )}
             {/* Live Indicator */}
             <div className="absolute top-6 left-6 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#e54c4c] text-white text-xs font-bold shadow-lg animate-pulse">
               <span className="w-2 h-2 rounded-full bg-white" />
-              <span>CANLI DOKÜMAN KAMERASI ({getCameraAspectOption(cameraAspectMode).badge})</span>
+              <span>
+                CANLI DOKÜMAN KAMERASI ({getCameraAspectOption(cameraAspectMode).badge}
+                {isCameraSharpBoost ? ' · SÜPER NET' : ''})
+              </span>
             </div>
           </div>
         )}
 
         {/* 3. RECEIVED MEDIA ITEM (Image, 200MB High-Res PDF Viewer, Video) */}
-        {!cameraStream && currentMedia && (
+        {!hasLiveCamera && currentMedia && (
           <div className="absolute inset-0 flex items-center justify-center overflow-hidden p-3 pb-20 md:pl-32">
 
             {currentMedia.type === 'video' ? (
@@ -2074,7 +2134,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
         )}
 
         {/* 3B. INTERACTIVE TOUCH / MOUSE DRAG-TO-PAN OVERLAY WHEN ZOOMED */}
-        {(currentMedia || cameraStream) && (isPanMode || (zoomLevel > 1 && !isDrawingEnabled && currentMedia?.type !== 'video')) && (
+        {(currentMedia || hasLiveCamera) && (isPanMode || (zoomLevel > 1 && !isDrawingEnabled && currentMedia?.type !== 'video')) && (
           <div
             onPointerDown={(e) => {
               e.preventDefault();
@@ -2119,8 +2179,8 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
         {/* 4. TRANSPARENT WHITEBOARD DRAWING CANVAS LAYER (Bi-directional Sync) */}
         <WhiteboardCanvas
           bgMode={bgMode}
-          isDrawingEnabled={isDrawingEnabled && !isPanMode && Boolean(currentMedia || cameraStream || bgMode !== 'transparent')}
-          hideToolbarOnMobile={!currentMedia && !cameraStream && bgMode === 'transparent'}
+          isDrawingEnabled={isDrawingEnabled && !isPanMode && Boolean(currentMedia || hasLiveCamera || bgMode !== 'transparent')}
+          hideToolbarOnMobile={!currentMedia && !hasLiveCamera && bgMode === 'transparent'}
           onToggleDrawing={() => {
             setIsPanMode(false);
             setIsDrawingEnabled((prev) => !prev);
@@ -2141,10 +2201,10 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
         />
 
         {/* 5. BOTTOM FLOATING CONTROL DOCK (320px-Safe Horizontal Scroll on Mobile, Crisp Dock on Desktop) */}
-        {(currentMedia || cameraStream) && (
+        {(currentMedia || hasLiveCamera) && (
           <div className="absolute bottom-2 sm:bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-1rem)] overflow-x-auto no-scrollbar flex items-center gap-1.5 sm:gap-2 bg-white/95 dark:bg-[#0b1a2d]/95 backdrop-blur-xl border border-slate-200 dark:border-[#193654] px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-2xl shadow-xl text-slate-800 dark:text-white">
             {/* Gallery Pagination */}
-            {mediaItems.length > 1 && !cameraStream && (
+            {mediaItems.length > 1 && !hasLiveCamera && (
               <div className="flex items-center gap-1 pr-2 border-r border-slate-200 dark:border-[#193654] shrink-0">
                 <button
                   onClick={() => setActiveMediaIndex((prev) => Math.max(0, prev - 1))}
@@ -2193,24 +2253,40 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
                 <FlipHorizontal className="w-4 h-4" />
               </button>
 
-              {cameraStream && (
-                <div className="flex items-center gap-0.5 bg-slate-100 dark:bg-[#071322] p-1 rounded-xl border border-slate-200 dark:border-[#193654] shrink-0">
-                  {CAMERA_ASPECT_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.mode}
-                      type="button"
-                      onClick={() => setCameraAspectMode(opt.mode)}
-                      className={`min-h-[28px] px-2 py-0.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                        cameraAspectMode === opt.mode
-                          ? 'bg-[#0284c7] text-white font-bold shadow-2xs'
-                          : 'text-slate-600 dark:text-[#8ba3bd] hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                      title={`${opt.label} (${opt.desc})`}
-                    >
-                      {opt.shortLabel}
-                    </button>
-                  ))}
-                </div>
+              {hasLiveCamera && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setIsCameraSharpBoost((prev) => !prev)}
+                    className={`min-h-[36px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                      isCameraSharpBoost
+                        ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs'
+                        : 'bg-slate-100 dark:bg-[#10243b] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#193654] hover:bg-slate-200 dark:hover:bg-[#15304f]'
+                    }`}
+                    title="Canlı kamera yazıları ve çizgileri için gerçek zamanlı Süper Netlik keskinleştirme filtresi"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                    <span>{isCameraSharpBoost ? 'Süper Net Açık' : 'Süper Net'}</span>
+                  </button>
+
+                  <div className="flex items-center gap-0.5 bg-slate-100 dark:bg-[#071322] p-1 rounded-xl border border-slate-200 dark:border-[#193654] shrink-0">
+                    {CAMERA_ASPECT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        onClick={() => setCameraAspectMode(opt.mode)}
+                        className={`min-h-[28px] px-2 py-0.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                          cameraAspectMode === opt.mode
+                            ? 'bg-[#0284c7] text-white font-bold shadow-2xs'
+                            : 'text-slate-600 dark:text-[#8ba3bd] hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                        title={`${opt.label} (${opt.desc})`}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    ))}
+                  </div>
+                </>
               )}
             </div>
 
@@ -2634,7 +2710,7 @@ export const TahtaPage: React.FC<TahtaPageProps> = ({ isEmbedded = false, onNavi
             onClick={() => setIsBoardCameraModalOpen(true)}
             className="hover:text-[#0284c7] dark:hover:text-[#38bdf8] transition-colors cursor-pointer"
           >
-            Kamera: <strong className="text-slate-800 dark:text-white underline decoration-dotted">{cameraStream ? 'Canlı Yayında' : 'Kapalı'}</strong>
+            Kamera: <strong className="text-slate-800 dark:text-white underline decoration-dotted">{hasLiveCamera ? 'Canlı Yayında' : 'Kapalı'}</strong>
           </button>
         </div>
       </footer>
